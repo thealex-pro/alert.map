@@ -2454,6 +2454,30 @@
         }
       }
 
+      // 0.5. Match the four small settlements before general city aliases.
+      // Telegram may use different apostrophes, asterisks, or omit punctuation.
+      // Search all useful message fields so a city is not lost when item.city is populated differently.
+      const normalizeSmallPlace = (value) => normalize(value)
+        .replace(/[’'ʼ`ʻʹ*]/gu, '')
+        .replace(/[^а-яёіїєґa-z0-9]+/giu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const smallPlaceText = normalizeSmallPlace([
+        item.city, item.text, item.message, item.region,
+        item.place, item.location, item.title
+      ].filter(Boolean).join(' '));
+      for (const cityKey of SMALL_SETTLEMENT_KEYS) {
+        const aliases = CITY_ALIASES[cityKey] || [cityKey];
+        for (const alias of aliases) {
+          let aliasText = normalizeSmallPlace(alias).replace(/^м\s+/u, '');
+          if (!aliasText) continue;
+          const re = new RegExp('(^|[^а-яёіїєґa-z0-9])' + aliasText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '([^а-яёіїєґa-z0-9]|$)', 'iu');
+          if (re.test(smallPlaceText)) {
+            return { kind: 'city', cityKey, regionKey: CITY_TO_REGION[cityKey] || 'Старогородська', districtKey: '' };
+          }
+        }
+      }
+
       // 1. Check hierarchy cities first (e.g. "Липецк", "м. Волгород", "Волгоградский")
       for (const [regKey, regObj] of Object.entries(REGION_HIERARCHY)) {
         for (const [cityKey, cityObj] of Object.entries(regObj.cities || {})) {
@@ -2469,11 +2493,16 @@
           }
         }
       }
+      // Normalize apostrophe variants and masking characters in small-city names.
+      // Telegram messages may contain straight/curly apostrophes or '*' instead.
       const cityCandidate = normalize(rawCity || rawText.split('\n')[0] || '').replace(/^м\.\s*/iu, '');
+      const cityCandidateLoose = cityCandidate.replace(/['’ʼ`ʻʹ*]/gu, '');
+      const rawTextLoose = normalize(rawText).replace(/['’ʼ`ʻʹ*]/gu, '');
       for (const [cityKey, aliases] of Object.entries(CITY_ALIASES)) {
         for (const alias of aliases) {
-          const re = new RegExp('(^|\\s|\\()' + alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '([\s(),:\n]|$)', 'iu');
-          if (re.test(cityCandidate) || re.test(normalize(rawText))) {
+          const aliasLoose = normalize(alias).replace(/['’ʼ`ʻʹ*]/gu, '');
+          const re = new RegExp('(^|[^а-яёіїєґa-z0-9])' + aliasLoose.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '([^а-яёіїєґa-z0-9]|$)', 'iu');
+          if (re.test(cityCandidateLoose) || re.test(rawTextLoose)) {
             return { kind: 'city', cityKey, regionKey: CITY_TO_REGION[cityKey] || '', districtKey: '' };
           }
         }
@@ -2739,7 +2768,7 @@
       }
       if (target.kind === 'city') {
         const mappedReg = CITY_TO_REGION[target.cityKey] || target.regionKey;
-        return mappedReg === selection;
+        return mappedReg === selection || regionMatchesSelection(mappedReg, selection);
       }
       const rawRegion = String(item.region || '').trim();
       const resolvedReg = target.regionKey || matchRegionName(item);
@@ -2949,7 +2978,9 @@
           }
           delete openByKey[key];
         } else if (lvl === 'red' || lvl === 'yellow') {
-          openByKey[key] = ev;
+          // Повторное сообщение об уже активной тревоге не сбрасывает таймер:
+          // сохраняем самое раннее время начала до реального отбоя.
+          if (!openByKey[key]) openByKey[key] = ev;
         } else if (lvl === 'explosion' && isExplosionMapActive(ev)) {
           const current = openByKey[key];
           const currentLevel = current ? detectLevel(current) : '';
@@ -2982,6 +3013,9 @@
       const cityLatestLevel = {};
       const regionLatestLevel = {};
       const districtLevels = {};
+      const cityLatestTime = {};
+      const regionLatestTime = {};
+      const districtLatestTime = {};
       const artilleryCityKeys = new Set();
       const artilleryRegionKeys = new Set();
       const artilleryDistrictKeys = new Set();
@@ -3002,28 +3036,41 @@
           target.cityKey = '';
         }
 
+        const eventTs = Date.parse(item.time || '');
+        const eventTime = Number.isFinite(eventTs) ? eventTs : 0;
         if (target.kind === 'city' && target.cityKey) {
-          // Для четырёх добавленных малых населённых пунктов отображаем только
-          // общие воздушные тревоги (красный/жёлтый уровень), без детализации
-          // взрывов и артиллерийских сообщений на уровне отдельного н.п.
+          // Small settlements show general air-alert states only; do not map
+          // explosion/artillery locations at the individual-settlement level.
           if (SMALL_SETTLEMENT_KEYS.has(target.cityKey) &&
               (lvl === 'explosion' || isArtilleryThreat(item) || isShellingThreat(item))) continue;
-          if (!(target.cityKey in cityLatestLevel)) {
+          if (!(target.cityKey in cityLatestTime) || eventTime >= cityLatestTime[target.cityKey]) {
+            cityLatestTime[target.cityKey] = eventTime;
             cityLatestLevel[target.cityKey] = lvl;
+            artilleryCityKeys.delete(target.cityKey);
+            shellingCityKeys.delete(target.cityKey);
+            explosionCityKeys.delete(target.cityKey);
             if (lvl === 'explosion') explosionCityKeys.add(target.cityKey);
             else if (lvl !== 'clear' && isArtilleryThreat(item)) artilleryCityKeys.add(target.cityKey);
             else if (lvl !== 'clear' && isShellingThreat(item)) shellingCityKeys.add(target.cityKey);
           }
         } else if (target.kind === 'district' && target.districtKey) {
-          if (!(target.districtKey in districtLevels)) {
+          if (!(target.districtKey in districtLatestTime) || eventTime >= districtLatestTime[target.districtKey]) {
+            districtLatestTime[target.districtKey] = eventTime;
             districtLevels[target.districtKey] = lvl;
+            artilleryDistrictKeys.delete(target.districtKey);
+            shellingDistrictKeys.delete(target.districtKey);
+            explosionDistrictKeys.delete(target.districtKey);
             if (lvl === 'explosion') explosionDistrictKeys.add(target.districtKey);
             else if (lvl !== 'clear' && isArtilleryThreat(item)) artilleryDistrictKeys.add(target.districtKey);
             else if (lvl !== 'clear' && isShellingThreat(item)) shellingDistrictKeys.add(target.districtKey);
           }
         } else if (target.kind === 'region' && target.regionKey) {
-          if (!(target.regionKey in regionLatestLevel)) {
+          if (!(target.regionKey in regionLatestTime) || eventTime >= regionLatestTime[target.regionKey]) {
+            regionLatestTime[target.regionKey] = eventTime;
             regionLatestLevel[target.regionKey] = lvl;
+            artilleryRegionKeys.delete(target.regionKey);
+            shellingRegionKeys.delete(target.regionKey);
+            explosionRegionKeys.delete(target.regionKey);
             if (lvl === 'explosion') explosionRegionKeys.add(target.regionKey);
             else if (lvl !== 'clear' && isArtilleryThreat(item)) artilleryRegionKeys.add(target.regionKey);
             else if (lvl !== 'clear' && isShellingThreat(item)) shellingRegionKeys.add(target.regionKey);
@@ -3551,6 +3598,64 @@
     }
 
     let isLoadingEvents = false;
+
+    // Сохраняем реальное начало активной воздушной тревоги для Жовтинська
+    // и Кривогір'я между перезагрузками. Запись создаётся только после
+    // получения соответствующего сообщения из Telegram/API и удаляется
+    // только после получения сообщения об отбое для того же населённого пункта.
+    const SMALL_CITY_ALERT_STORAGE_KEY = 'smallSettlementActiveAirAlerts_v1';
+    function mergePersistentSmallSettlementAlerts(rawEvents) {
+      let saved = {};
+      try {
+        const parsed = JSON.parse(localStorage.getItem(SMALL_CITY_ALERT_STORAGE_KEY) || '{}');
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) saved = parsed;
+      } catch (_) { saved = {}; }
+
+      const ordered = [...rawEvents].filter(x => x && typeof x === 'object')
+        .sort((a, b) => Date.parse(a.time || 0) - Date.parse(b.time || 0));
+
+      for (const ev of ordered) {
+        const target = parseAlertTarget(ev);
+        if (target.kind !== 'city' || !target.cityKey || !SMALL_SETTLEMENT_KEYS.has(target.cityKey)) continue;
+        const key = 'city:' + target.cityKey;
+        const level = detectLevel(ev);
+        const ts = Date.parse(ev.time || 0);
+        if (!Number.isFinite(ts)) continue;
+        if (level === 'clear') {
+          delete saved[key];
+        } else if (level === 'red' || level === 'yellow') {
+          // Не перезаписываем первоначальное время повторными сообщениями.
+          if (!saved[key]) {
+            saved[key] = {
+              region: safeStr(ev.region) || 'Старогородська',
+              city: safeStr(ev.city) || target.cityKey,
+              type: safeStr(ev.type) || level,
+              status: 'active',
+              time: new Date(ts).toISOString(),
+              text: safeStr(ev.text) || (level === 'yellow' ? '🟡 Повітряна тривога' : '🔴 Повітряна тривога'),
+              _persistedSmallCityAlert: true
+            };
+          }
+        }
+      }
+
+      try { localStorage.setItem(SMALL_CITY_ALERT_STORAGE_KEY, JSON.stringify(saved)); } catch (_) {}
+
+      const merged = [...rawEvents];
+      for (const [key, ev] of Object.entries(saved)) {
+        const cityKey = key.replace(/^city:/, '');
+        const hasActiveInFeed = ordered.some(item => {
+          const target = parseAlertTarget(item);
+          const level = detectLevel(item);
+          return target.kind === 'city' && target.cityKey === cityKey &&
+            (level === 'red' || level === 'yellow') &&
+            Date.parse(item.time || 0) >= Date.parse(ev.time || 0);
+        });
+        if (!hasActiveInFeed) merged.push(ev);
+      }
+      return merged;
+    }
+
     async function loadEvents(opts = {}) {
       if (isLoadingEvents) return;
       isLoadingEvents = true;
@@ -3580,12 +3685,13 @@
             text: safeStr(it.text),
             time: safeStr(it.time)
           }));
-        allEvents = mergedRaw
+        const mergedWithPersistentSmallCityAlerts = mergePersistentSmallSettlementAlerts(mergedRaw);
+        allEvents = mergedWithPersistentSmallCityAlerts
           .filter((item) => {
             const t = Date.parse(item.time);
             const isLipska = normalize([item.region, item.city, item.text].filter(Boolean).join(' ')).match(/липськ|березівськ|венграновськ/);
             const isZhyt = normalize([item.region, item.city, item.text].filter(Boolean).join(' ')).match(/житгород|зеленськ|житенськ|здобинськ/);
-            return isLipska || isZhyt || Number.isNaN(t) || (Date.now() - t) <= SEVEN_DAYS;
+            return Boolean(item._persistedSmallCityAlert) || isLipska || isZhyt || Number.isNaN(t) || (Date.now() - t) <= SEVEN_DAYS;
           })
           .sort((a, b) => Date.parse(b.time || 0) - Date.parse(a.time || 0));
 
