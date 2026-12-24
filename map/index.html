@@ -257,6 +257,14 @@
       .layout { grid-template-columns: 1fr; grid-template-rows: 58vh 42vh; }
       aside { border-left: none; border-top: 1px solid #334155; }
     }
+    .leaflet-image-layer {
+      image-rendering: -webkit-optimize-contrast;
+      will-change: transform;
+    }
+    .leaflet-tooltip {
+      transition: none !important;
+    }
+
   </style>
 </head>
 <body>
@@ -270,7 +278,9 @@
       <select id="regionSelect">
         <option value="">Все области (7 дней)</option>
       </select>
-      <button id="pointsBtn">📍 Точки</button>
+            <button id="pointsBtn">📍 Точки</button>
+      <button id="drawBorderBtn">✏️ Маркер</button>
+      <button id="clearDrawBtn">🧹 Очистить рисовку</button>
       <button id="resetZoomBtn">🔍 Сброс вида</button>
       <button id="reloadBtn">🔄 Обновить</button>
     </div>
@@ -280,6 +290,7 @@
     <div id="coordsLine" class="coords-text"></div>
     <div class="coords-btns">
       <button id="undoBtn">↩️ Назад</button>
+      <button id="deleteMarkerBtn">❌ Удалить маркер</button>
       <button id="clearBtn">🗑️ Очистить</button>
       <button id="copyBtn" class="primary">📋 Копировать</button>
     </div>
@@ -1522,6 +1533,11 @@
 
     const map = L.map('map', {
       crs: L.CRS.Simple,
+      preferCanvas: true,
+      zoomAnimation: true,
+      zoomSnap: 0.25,
+      zoomDelta: 0.5,
+      wheelPxPerZoomLevel: 120,
       minZoom: -2,
       maxZoom: 3
     });
@@ -1629,21 +1645,93 @@
     let allEvents = [];
     let selectedRegion = '';
     let selectedCity = '';
-    let collectingPoints = false;
+        let collectingPoints = false;
+    let borderMarkerMode = false;
+    let isDrawingFreehand = false;
+    let lastDrawPoint = null;
     let pickedNumbers = [];
+    let borderNumbers = [];
+    const borderDrawLayer = L.layerGroup().addTo(map);
 
     function drawPickedLine() {
       customPointsLayer.clearLayers();
       document.getElementById('coordsLine').textContent = pickedNumbers.join(', ');
 
       const pairs = toPairs(pickedNumbers).filter(isValidPair);
-      if (pairs.length >= 2) {
-        L.polyline(pairs, {
+         function drawPickedLine() {
+      document.getElementById('coordsLine').textContent = pickedNumbers.join(', ');
+      const pairs = toPairs(pickedNumbers).filter(isValidPair);
+
+      if (!pairs.length) {
+        customPointsLayer.clearLayers();
+        activePickedPolyline = null;
+        return;
+      }
+
+      if (!activePickedPolyline) {
+        customPointsLayer.clearLayers();
+        activePickedPolyline = L.polyline(pairs, {
+          renderer: drawRenderer,
           color: '#2563eb',
           weight: 2.5,
           dashArray: '3 5'
         }).addTo(customPointsLayer);
+
+        for (const [y, x] of pairs) {
+          L.circleMarker([y, x], {
+            renderer: drawRenderer,
+            radius: 4,
+            color: '#0f172a',
+            weight: 1.5,
+            fillColor: '#fbbf24',
+            fillOpacity: 1
+          }).addTo(customPointsLayer);
+        }
+      } else {
+        activePickedPolyline.setLatLngs(pairs);
+        const last = pairs[pairs.length - 1];
+        L.circleMarker(last, {
+          renderer: drawRenderer,
+          radius: 4,
+          color: '#0f172a',
+          weight: 1.5,
+          fillColor: '#fbbf24',
+          fillOpacity: 1
+        }).addTo(customPointsLayer);
       }
+    }
+
+    function drawBorderLine() {
+      document.getElementById('coordsLine').textContent = borderNumbers.join(', ');
+      const pairs = toPairs(borderNumbers).filter(isValidPair);
+
+      if (!pairs.length) {
+        borderDrawLayer.clearLayers();
+        activeBorderPolyline = null;
+        return;
+      }
+
+      if (!activeBorderPolyline) {
+        borderDrawLayer.clearLayers();
+        activeBorderPolyline = L.polyline(pairs, {
+          renderer: drawRenderer,
+          color: '#ef4444',
+          weight: 2.5
+        }).addTo(borderDrawLayer);
+
+        L.circleMarker(pairs[0], {
+          renderer: drawRenderer,
+          radius: 4,
+          color: '#ffffff',
+          weight: 1.5,
+          fillColor: '#22c55e',
+          fillOpacity: 1
+        }).addTo(borderDrawLayer);
+      } else {
+        activeBorderPolyline.setLatLngs(pairs);
+      }
+    }
+
       for (const [y, x] of pairs) {
         L.circleMarker([y, x], {
           radius: 4,
@@ -1652,6 +1740,28 @@
           fillColor: '#fbbf24',
           fillOpacity: 1
         }).addTo(customPointsLayer);
+      }
+    }
+
+    function drawBorderLine() {
+      borderDrawLayer.clearLayers();
+      document.getElementById('coordsLine').textContent = borderNumbers.join(', ');
+
+      const pairs = toPairs(borderNumbers).filter(isValidPair);
+      if (pairs.length >= 2) {
+        L.polyline(pairs, {
+          color: '#ef4444',
+          weight: 2.5
+        }).addTo(borderDrawLayer);
+      }
+      if (pairs.length >= 1) {
+        L.circleMarker(pairs[0], {
+          radius: 4,
+          color: '#ffffff',
+          weight: 1.5,
+          fillColor: '#22c55e',
+          fillOpacity: 1
+        }).addTo(borderDrawLayer);
       }
     }
 
@@ -1665,33 +1775,108 @@
       }
     });
 
-    document.getElementById('pointsBtn').addEventListener('click', (e) => {
+    map.on('mousedown', (e) => {
+      if (!borderMarkerMode || e.originalEvent.button !== 0) return;
+      isDrawingFreehand = true;
+      const y = Math.round(e.latlng.lat);
+      const x = Math.round(e.latlng.lng);
+      lastDrawPoint = [y, x];
+      borderNumbers.push(y, x);
+      drawBorderLine();
+    });
+
+    map.on('mousemove', (e) => {
+      if (!borderMarkerMode || !isDrawingFreehand) return;
+      const y = Math.round(e.latlng.lat);
+      const x = Math.round(e.latlng.lng);
+      if (!lastDrawPoint || Math.hypot(y - lastDrawPoint[0], x - lastDrawPoint[1]) >= 2) {
+        lastDrawPoint = [y, x];
+        borderNumbers.push(y, x);
+        drawBorderLine();
+      }
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (isDrawingFreehand) {
+        isDrawingFreehand = false;
+        lastDrawPoint = null;
+      }
+    });
+
+    document.getElementById('pointsBtn')?.addEventListener('click', (e) => {
       collectingPoints = !collectingPoints;
+      if (collectingPoints && borderMarkerMode) {
+        borderMarkerMode = false;
+        map.dragging.enable();
+        document.getElementById('drawBorderBtn')?.classList.remove('active');
+        document.getElementById('map').style.cursor = '';
+      }
       e.currentTarget.classList.toggle('active', collectingPoints);
-      document.getElementById('coordsStrip').classList.toggle('show', collectingPoints);
+      document.getElementById('coordsStrip').classList.toggle('show', collectingPoints || borderMarkerMode);
+      if (collectingPoints) drawPickedLine();
     });
 
-    document.getElementById('undoBtn').addEventListener('click', () => {
-      pickedNumbers.pop();
-      pickedNumbers.pop();
-      drawPickedLine();
+    document.getElementById('drawBorderBtn')?.addEventListener('click', (e) => {
+      borderMarkerMode = !borderMarkerMode;
+      if (borderMarkerMode) {
+        if (collectingPoints) {
+          collectingPoints = false;
+          document.getElementById('pointsBtn')?.classList.remove('active');
+        }
+        map.dragging.disable();
+        document.getElementById('coordHint').textContent = 'Зажми ЛКМ и веди по карте, чтобы обвести границу';
+      } else {
+        isDrawingFreehand = false;
+        map.dragging.enable();
+        document.getElementById('coordHint').textContent = 'Клик по области — история • Клик по карте — число';
+      }
+      e.currentTarget.classList.toggle('active', borderMarkerMode);
+      document.getElementById('map').style.cursor = borderMarkerMode ? 'crosshair' : '';
+      document.getElementById('coordsStrip').classList.toggle('show', collectingPoints || borderMarkerMode);
+      if (borderMarkerMode) drawBorderLine();
     });
 
-    document.getElementById('clearBtn').addEventListener('click', () => {
+    document.getElementById('clearDrawBtn')?.addEventListener('click', () => {
+      borderNumbers = [];
       pickedNumbers = [];
-      drawPickedLine();
+      borderDrawLayer.clearLayers();
+      customPointsLayer.clearLayers();
+      document.getElementById('coordsLine').textContent = '';
+      document.getElementById('coordHint').textContent = 'Рисовка очищена';
     });
 
-    document.getElementById('copyBtn').addEventListener('click', async () => {
-      const text = pickedNumbers.join(', ');
+    document.getElementById('undoBtn')?.addEventListener('click', () => {
+      if (borderMarkerMode) {
+        borderNumbers.pop();
+        borderNumbers.pop();
+        drawBorderLine();
+      } else {
+        pickedNumbers.pop();
+        pickedNumbers.pop();
+        drawPickedLine();
+      }
+    });
+
+    document.getElementById('clearBtn')?.addEventListener('click', () => {
+      if (borderMarkerMode) {
+        borderNumbers = [];
+        drawBorderLine();
+      } else {
+        pickedNumbers = [];
+        drawPickedLine();
+      }
+    });
+
+    document.getElementById('copyBtn')?.addEventListener('click', async () => {
+      const arr = borderMarkerMode ? borderNumbers : pickedNumbers;
+      const text = arr.join(', ');
       try {
         await navigator.clipboard.writeText(text);
-        document.getElementById('coordHint').textContent = 'Скопировано чисел: ' + pickedNumbers.length;
+        document.getElementById('coordHint').textContent = 'Скопировано чисел: ' + arr.length;
       } catch {
         document.getElementById('coordHint').textContent = 'Скопируй числа из строки сверху';
       }
     });
-
     function safeStr(v) {
       if (v === null || v === undefined) return '';
       if (typeof v === 'string') return v;
@@ -2959,6 +3144,9 @@
       const chrono = [...events].sort((a, b) => Date.parse(a.time || 0) - Date.parse(b.time || 0));
       const openByKey = {};
       const activeList = [];
+      // Отдельный набор маркеров карты: тревога, артобстрел и каждый взрыв
+      // учитываются независимо, даже если относятся к одной местности.
+      const mapIconsByKey = new Map();
       const durationByEvent = new WeakMap();
       const endTimeByEvent = new WeakMap();
 
@@ -2977,31 +3165,61 @@
             }
           }
           delete openByKey[key];
-        } else if (lvl === 'red' || lvl === 'yellow') {
-          // Повторное сообщение об уже активной тревоге не сбрасывает таймер:
-          // сохраняем самое раннее время начала до реального отбоя.
+          for (const mapKey of [...mapIconsByKey.keys()]) {
+            if (mapKey.startsWith(key + '|')) mapIconsByKey.delete(mapKey);
+          }
+        } else if (isArtilleryThreat(ev) || isShellingThreat(ev)) {
+          // Артобстрел — самостоятельная иконка, не замещающая тревогу.
+          const iconKey = key + '|artillery';
+          if (!mapIconsByKey.has(iconKey)) mapIconsByKey.set(iconKey, { key, event: ev });
           if (!openByKey[key]) openByKey[key] = ev;
+        } else if (lvl === 'red' || lvl === 'yellow') {
+          // Повторное сообщение об уже активной тревоге не сбрасывает таймер.
+          if (!openByKey[key]) openByKey[key] = ev;
+          const iconKey = key + '|alarm';
+          if (!mapIconsByKey.has(iconKey)) mapIconsByKey.set(iconKey, { key, event: ev });
         } else if (lvl === 'explosion' && isExplosionMapActive(ev)) {
           const current = openByKey[key];
           const currentLevel = current ? detectLevel(current) : '';
-          // Взрыв во время уже открытой красной/жёлтой тревоги не заменяет её
-          // в закреплённом блоке — он будет показан внутри карточки этой тревоги.
           if (!current || (currentLevel !== 'red' && currentLevel !== 'yellow')) {
             openByKey[key] = ev;
           }
+          // Каждый отдельный активный взрыв получает собственный маркер.
+          const iconKey = key + '|explosion|' + String(ev.time || '') + '|' + String(chrono.indexOf(ev));
+          mapIconsByKey.set(iconKey, { key, event: ev });
         }
       }
 
-      // Any still open in openByKey is an active pinned alert
+      // Any still open in openByKey is an active pinned alert.
       for (const [key, ev] of Object.entries(openByKey)) {
         activeList.push({ key, event: ev });
       }
       activeList.sort((a, b) => Date.parse(b.event.time || 0) - Date.parse(a.event.time || 0));
 
-      return { activeList, durationByEvent, endTimeByEvent };
+      const mapIconList = [...mapIconsByKey.values()].filter(({ event }) =>
+        detectLevel(event) !== 'explosion' || isExplosionMapActive(event)
+      );
+      return { activeList, mapIconList, durationByEvent, endTimeByEvent };
     }
 
     function renderMapAndList() {
+      // Не перерисовываем карту заново каждые 10 сек, если ничего не поменялось
+      const curSig = [
+        allEvents.length,
+        allEvents[0]?.time || '',
+        allEvents[0]?.text || '',
+        selectedRegion,
+        selectedDistrict,
+        selectedCity,
+        document.getElementById('regionFilter')?.value || '',
+        document.getElementById('periodFilter')?.value || ''
+      ].join('|');
+      if (window.__lastRenderSig === curSig && !window.__forceNextRender) {
+        return;
+      }
+      window.__lastRenderSig = curSig;
+      window.__forceNextRender = false;
+
       const listEl = document.getElementById('list');
       regionsLayer.clearLayers();
       districtsAlertLayer.clearLayers();
@@ -3041,9 +3259,7 @@
         if (target.kind === 'city' && target.cityKey) {
           // Small settlements show general air-alert states only; do not map
           // explosion/artillery locations at the individual-settlement level.
-          if (SMALL_SETTLEMENT_KEYS.has(target.cityKey) &&
-              (lvl === 'explosion' || isArtilleryThreat(item) || isShellingThreat(item))) continue;
-          if (!(target.cityKey in cityLatestTime) || eventTime >= cityLatestTime[target.cityKey]) {
+            if (!(target.cityKey in cityLatestTime) || eventTime >= cityLatestTime[target.cityKey]) {
             cityLatestTime[target.cityKey] = eventTime;
             cityLatestLevel[target.cityKey] = lvl;
             artilleryCityKeys.delete(target.cityKey);
@@ -3260,18 +3476,22 @@
           lineJoin: 'round',
           lineCap: 'round',
           fillColor,
-          fillOpacity: isSmallSettlement && !isSelected && alertLvl !== 'red' && alertLvl !== 'yellow' ? 0 : fillOpacity
+          fillOpacity: isSmallSettlement && !isSelected && alertLvl !== 'red' && alertLvl !== 'yellow' && alertLvl !== 'explosion' && !explosionCityKeys.has(cityKey) ? 0 : fillOpacity
+
         })
           .bindTooltip(cityKey, { direction: 'top', permanent: isSmallSettlement, className: isSmallSettlement ? 'city-name-label' : '' })
-          .on('click', (e) => {
+                    .on('click', (e) => {
             L.DomEvent.stopPropagation(e);
             if (!collectingPoints) {
-              selectCity(isSelected ? '' : cityKey);
+              if (isSmallSettlement && parentReg) {
+                selectRegion(selectedRegion === parentReg ? '' : parentReg);
+              } else {
+                selectCity(isSelected ? '' : cityKey);
+              }
             }
           })
           .addTo(citiesLayer);
       }
-
 
       // Вместо синей заливки применяем загруженное изображение ко всем активным полигонам взрывов.
       // Слой изображения ограничен границами самого полигона.
@@ -3309,7 +3529,8 @@
       // Каждая иконка ставится в центр полигона соответствующего города,
       // района или области и не заменяет цветную заливку территории.
       const mapIconSessions = computeAlertSessions(allEvents);
-      for (const entry of mapIconSessions.activeList) {
+      const mapMarkerGroups = new Map();
+      for (const entry of mapIconSessions.mapIconList) {
         const ev = entry.event;
         const lvl = detectLevel(ev);
 
@@ -3347,18 +3568,31 @@
 
         if (!isValidPair(point)) continue;
 
-        const mapAlertIcon = L.divIcon({
-          className: 'map-alert-icon-marker',
-          html: '<img src="' + iconFile + '" alt="' + iconTitle + '" title="' + iconTitle + '" style="display:block;width:39px;height:39px;object-fit:contain;filter:drop-shadow(0 1px 2px rgba(0,0,0,.65));">',
-          iconSize: [39, 39],
-          iconAnchor: [19.5, 19.5]
+        if (!mapMarkerGroups.has(entry.key)) mapMarkerGroups.set(entry.key, []);
+        mapMarkerGroups.get(entry.key).push({ point, iconFile, iconTitle });
+      }
+
+      // Рисуем все иконки одной местности рядом: между краями соседних
+      // значков ровно около 1 мм (3.78 CSS-пикселя), в том числе при зуме.
+      const MAP_ICON_SIZE = 39;
+      const MAP_ICON_GAP = 96 / 25.4; // 1 мм в CSS-пикселях
+      for (const group of mapMarkerGroups.values()) {
+        const count = group.length;
+        group.forEach((marker, index) => {
+          const offsetX = (index - (count - 1) / 2) * (MAP_ICON_SIZE + MAP_ICON_GAP);
+          const mapAlertIcon = L.divIcon({
+            className: 'map-alert-icon-marker',
+            html: '<img src="' + marker.iconFile + '" alt="' + marker.iconTitle + '" title="' + marker.iconTitle + '" style="display:block;width:39px;height:39px;object-fit:contain;filter:drop-shadow(0 1px 2px rgba(0,0,0,.65));">',
+            iconSize: [MAP_ICON_SIZE, MAP_ICON_SIZE],
+            iconAnchor: [MAP_ICON_SIZE / 2 - offsetX, MAP_ICON_SIZE / 2]
+          });
+          L.marker(marker.point, {
+            icon: mapAlertIcon,
+            interactive: false,
+            keyboard: false,
+            zIndexOffset: 1500 + index
+          }).addTo(markersLayer);
         });
-        L.marker(point, {
-          icon: mapAlertIcon,
-          interactive: false,
-          keyboard: false,
-          zIndexOffset: 1500
-        }).addTo(markersLayer);
       }
 
       const activeSelection = selectedCity
@@ -4532,12 +4766,317 @@ const SMALL_SETTLEMENT_DEFINITIONS = [
   { key: 'м. Ворожба', aliases: ['ворожба','ворожбі','ворожбу','ворожбою','ворожбы','ворожбе'], points: [655,289,650,287,649,292,642,297,654,305,655,305,655,303,655,289,655,289] },
   { key: 'смт Покровськ', aliases: ['покровськ','покровська','покровську','покровськом','покровск','покровска','покровску'], points: [651,260,643,255,640,250,643,243,644,242,643,243,640,237,639,229,639,227,654,223,656,241,652,260,652,260,652,260] }
 ];
+
+SMALL_SETTLEMENT_DEFINITIONS.push(
+  {
+    key: "с. Лук'яшівка",
+    region: 'Волгородська',
+    aliases: ["лук'яшівка", "лук*яшівка", "лукяшівка", "лук'яшівці", "лук'яшівку", "лук'яшівки", "лукьяшовка", "лукьяшовке"],
+    points: [553, 207, 545, 207, 542, 209, 542, 215, 541, 218, 542, 219, 542, 222, 544, 225, 544, 226, 544, 226, 557, 226, 554, 207]
+  },
+  {
+    key: 'м. Покронськ',
+    region: 'Волгородська',
+    aliases: ['покронськ', 'покронська', 'покронську', 'покронськом', 'покронск', 'покронска', 'покронске'],
+    points: [553, 207, 545, 207, 543, 205, 542, 205, 541, 204, 541, 185, 541, 184, 540, 183, 540, 177, 543, 173, 545, 173, 549, 175, 553, 207]
+  },
+  {
+    key: 'м. Константинополь',
+    region: 'Волгородська',
+    aliases: ['константинополь', 'константинополі', 'константинополю', 'константинополя', 'константинополе'],
+    points: [541, 200, 538, 208, 540, 210, 541, 210, 542, 212, 542, 209, 545, 207, 543, 205, 542, 204, 541, 200, 541, 200, 541, 200]
+  },
+  {
+    key: 'с. Горівка',
+    region: 'Волгородська',
+    aliases: ['горівка', 'горівці', 'горівку', 'горівки', 'горовка', 'горовке', 'горовку'],
+    points: [541, 199, 537, 208, 536, 205, 532, 203, 530, 197, 528, 193, 525, 190, 524, 188, 522, 186, 520, 183, 520, 181, 519, 180, 518, 178, 515, 176, 515, 172, 516, 168, 527, 168, 531, 165, 544, 173, 543, 173, 540, 177, 540, 183, 541, 184, 541, 184, 541, 199, 541, 199, 541, 199, 541, 199, 541, 199]
+  },
+  {
+    key: 'м. Луків',
+    region: 'Волгородська',
+    aliases: ['луків', 'лукові', 'лукова', 'лукову', 'луківський', 'луков', 'лукове', 'лукова'],
+    points: [532, 203, 531, 199, 530, 196, 529, 194, 527, 190, 526, 190, 523, 193, 522, 196, 523, 200, 523, 202, 526, 202, 528, 201, 529, 203, 532, 203, 532, 203, 532, 203]
+  },
+  {
+    key: 'смт Петрополь',
+    region: 'Волгородська',
+    aliases: ['петрополь', 'петрополі', 'петрополю', 'петрополя', 'петрополе'],
+    points: [541, 222, 542, 219, 541, 217, 542, 211, 538, 210, 536, 205, 532, 203, 525, 204, 518, 209, 517, 212, 518, 215, 517, 218, 517, 221, 527, 226, 544, 226, 541, 222, 541, 222, 541, 222]
+  },
+  {
+    key: 'м. Преображенка',
+    region: 'Волгородська',
+    aliases: ['преображенка', 'преображенці', 'преображенку', 'преображенки', 'преображенке'],
+    points: [525, 190, 523, 193, 520, 193, 515, 191, 514, 189, 512, 188, 511, 186, 509, 186, 507, 182, 509, 177, 508, 175, 507, 173, 507, 172, 515, 171, 515, 176, 517, 177, 518, 180, 520, 181, 520, 183, 522, 187, 524, 188, 525, 189, 525, 190]
+  },
+  {
+    key: 'м. Боронськ',
+    region: 'Волгородська',
+    aliases: ['боронськ', 'боронська', 'боронську', 'боронськом', 'боронск', 'боронска', 'боронске'],
+    points: [516, 192, 515, 191, 514, 189, 512, 188, 511, 186, 509, 186, 507, 182, 509, 178, 508, 176, 507, 172, 507, 174, 507, 172, 497, 173, 495, 197, 498, 199, 503, 199, 505, 198, 508, 192, 516, 192]
+  },
+    {
+    key: 'с. Волинка',
+    region: 'Волгородська',
+    aliases: ['волинка', 'волинці', 'волинку', 'волинки', 'волынка', 'волынке', 'волынку'],
+    points: [523, 193, 519, 193, 516, 191, 516, 192, 515, 192, 508, 192, 505, 198, 514, 206, 515, 206, 516, 208, 517, 208, 518, 209, 525, 203, 523, 202, 523, 200, 522, 196, 523, 194, 523, 194, 523, 193, 523, 193, 523, 193]
+  },
+  {
+    key: 'смт Грозинь',
+    region: 'Волгородська',
+    aliases: ['грозинь', 'грозині', 'грозиню', 'грозиня', 'грозине'],
+    points: [518, 221, 517, 218, 518, 215, 517, 213, 517, 210, 519, 209, 515, 206, 514, 206, 513, 205, 505, 198, 501, 199, 499, 199, 496, 197, 495, 199, 496, 196, 496, 196, 495, 196, 495, 199, 493, 203, 492, 215, 504, 222, 518, 221, 518, 221, 518, 221]
+  }
+);
+SMALL_SETTLEMENT_DEFINITIONS.push(
+  {
+    key: 'м. Вільноандріївка',
+    region: 'Волгородська',
+    aliases: ['вільноандріївка', 'вільноандріївці', 'вільноандріївку', 'вільноандріївки', 'вольноандреевка', 'вольноандреевке', 'вольноандреевку'],
+    points: [552, 151, 542, 142, 541, 144, 539, 144, 538, 143, 536, 141, 534, 140, 533, 138, 531, 137, 530, 135, 528, 137, 526, 141, 525, 142, 524, 145, 526, 146, 526, 152, 529, 158, 529, 164, 530, 165, 550, 175, 552, 151]
+  },
+  {
+    key: 'м. Мирненськ',
+    region: 'Волгородська',
+    aliases: ['мирненськ', 'мирненська', 'мирненську', 'мирненськом', 'мирненск', 'мирненска', 'мирненске'],
+    points: [552, 151, 555, 128, 549, 125, 547, 125, 545, 126, 543, 125, 543, 123, 535, 119, 534, 119, 532, 118, 532, 117, 530, 117, 529, 116, 522, 116, 520, 117, 518, 120, 521, 125, 522, 128, 521, 131, 522, 133, 523, 135, 526, 137, 529, 136, 530, 135, 531, 137, 533, 138, 534, 140, 536, 141, 537, 143, 539, 144, 541, 144, 542, 142, 552, 151]
+  },
+  {
+    key: 'м. Динівськ',
+    region: 'Волгородська',
+    aliases: ['динівськ', 'динівська', 'динівську', 'динівськом', 'дыновск', 'дыновска', 'дыновске', 'диновск'],
+    points: [555, 128, 555, 103, 553, 105, 549, 99, 545, 105, 539, 103, 534, 98, 527, 96, 521, 99, 516, 105, 516, 107, 518, 108, 521, 114, 521, 116, 528, 116, 530, 117, 533, 119, 537, 119, 543, 123, 543, 125, 545, 126, 548, 125, 551, 126, 552, 127, 555, 128]
+  },
+  {
+    key: 'м. Аканкогуа',
+    region: 'Волгородська',
+    aliases: ['аканкогуа', 'аконкагуа', 'аканкагуа'],
+    points: [526, 96, 520, 100, 515, 105, 517, 107, 518, 108, 521, 114, 521, 116, 516, 116, 514, 113, 510, 111, 508, 107, 508, 99, 512, 99, 514, 98, 517, 100, 519, 97, 526, 96]
+  },
+  {
+    key: 'м. Бердичів',
+    region: 'Волгородська',
+    aliases: ['бердичів', 'бердичева', 'бердичеву', 'бердичеві', 'бердичевом', 'бердичев', 'бердичеве'],
+    points: [530, 165, 529, 164, 529, 164, 529, 158, 526, 152, 526, 143, 514, 137, 512, 134, 510, 132, 510, 134, 509, 136, 509, 140, 508, 142, 508, 144, 507, 146, 509, 150, 508, 152, 508, 156, 512, 163, 512, 165, 514, 165, 514, 167, 514, 167, 516, 168, 516, 168, 517, 168, 527, 168, 530, 165, 530, 164, 529, 164, 530, 164]
+  },
+  {
+    key: 'с. Нулінське',
+    region: 'Волгородська',
+    aliases: ['нулінське', 'нулінського', 'нулінському', 'нулінськім', 'нулинское', 'нулинского', 'нулинском'],
+    points: [514, 167, 514, 165, 512, 165, 512, 163, 508, 156, 508, 153, 509, 150, 507, 146, 508, 144, 506, 143, 505, 141, 505, 135, 505, 132, 506, 131, 503, 127, 504, 125, 497, 123, 496, 151, 495, 160, 496, 173, 515, 171, 516, 168, 515, 167, 515, 167]
+  },
+  {
+    key: 'м. Вільшани',
+    region: 'Волгородська',
+    aliases: ['вільшани', 'вільшанах', 'вільшанам', 'вільшан', 'ольшаны', 'ольшанах', 'ольшанам'],
+    points: [508, 142, 506, 141, 505, 138, 505, 135, 509, 132, 510, 134, 509, 136, 509, 140, 508, 142]
+  },
+  {
+    key: 'м. Дерначі',
+    region: 'Волгородська',
+    aliases: ['дерначі', 'дерначах', 'дерначам', 'дерначів', 'дерначи', 'дерначами'],
+    points: [525, 142, 513, 137, 512, 134, 509, 132, 508, 129, 510, 122, 509, 119, 508, 117, 507, 115, 510, 111, 514, 113, 516, 117, 520, 117, 518, 121, 519, 123, 521, 126, 522, 128, 521, 131, 522, 134, 524, 136, 529, 135, 528, 136, 528, 137, 525, 142]
+  },
+  {
+    key: 'м. Черськ',
+    region: 'Волгородська',
+    aliases: ['черськ', 'черська', 'черську', 'черськом', 'черск', 'черска', 'черске'],
+    points: [504, 125, 497, 123, 498, 71, 500, 72, 503, 77, 503, 83, 504, 89, 510, 90, 513, 92, 514, 98, 512, 99, 508, 99, 508, 107, 510, 111, 507, 115, 506, 113, 505, 111, 503, 110, 503, 111, 502, 112, 505, 118, 502, 121, 504, 125]
+  }
+);
+SMALL_SETTLEMENT_DEFINITIONS.push(
+  {
+    key: 'м. Жолудів',
+    region: 'Волгородська',
+    aliases: ['жолудів', 'жолудова', 'жолудову', 'жолудові', 'жолудовом', 'жолудов', 'жолудове'],
+    points: [551, 79, 549, 79, 545, 75, 539, 72, 535, 72, 535, 73, 529, 79, 531, 83, 530, 86, 530, 88, 528, 89, 528, 91, 530, 97, 534, 98, 539, 103, 545, 104, 545, 104, 549, 99, 553, 105, 555, 103, 551, 79]
+  },
+  {
+    key: 'м. Вознесенськ',
+    region: 'Волгородська',
+    aliases: ['вознесенськ', 'вознесенська', 'вознесенську', 'вознесенськом', 'вознесенск', 'вознесенска', 'вознесенске'],
+    points: [551, 80, 549, 70, 550, 63, 548, 62, 546, 62, 536, 56, 534, 57, 533, 55, 527, 52, 521, 58, 522, 69, 526, 71, 531, 74, 535, 74, 535, 72, 539, 72, 545, 75, 548, 78, 551, 80]
+  },
+  {
+    key: 'с. Крадолля',
+    region: 'Волгородська',
+    aliases: ['крадолля', 'крадоллі', 'крадоллю', 'крадоллям', 'крадолье', 'крадолья'],
+    points: [550, 63, 551, 60, 549, 56, 550, 54, 544, 47, 534, 40, 523, 36, 518, 43, 521, 58, 527, 52, 533, 55, 534, 57, 536, 56, 546, 62, 547, 62, 550, 63]
+  },
+  {
+    key: 'м. Білопавлівка',
+    region: 'Волгородська',
+    aliases: ['білопавлівка', 'білопавлівці', 'білопавлівку', 'білопавлівки', 'белопавловка', 'белопавловке', 'белопавловку'],
+    points: [521, 58, 518, 43, 512, 42, 510, 47, 506, 49, 507, 52, 504, 56, 504, 56, 509, 64, 511, 65, 512, 67, 515, 67, 516, 68, 518, 70, 520, 71, 524, 71, 522, 70, 521, 58, 521, 58, 521, 58]
+  },
+    {
+    key: 'с. Конка',
+    region: 'Волгородська',
+    aliases: ['конка', 'конці', 'конку', 'конки', 'конке'],
+    points: [507, 52, 506, 49, 502, 51, 504, 55, 507, 52]
+  },
+
+  {
+    key: 'м. Старнодар',
+    region: 'Волгородська',
+    aliases: ['старнодар', 'старнодара', 'старнодару', 'старнодарі', 'старнодаром', 'старнодаре'],
+    points: [530, 96, 527, 91, 528, 89, 530, 88, 530, 86, 531, 84, 529, 80, 530, 78, 530, 76, 531, 74, 526, 71, 520, 71, 516, 68, 514, 67, 512, 67, 511, 65, 509, 64, 507, 66, 507, 67, 507, 68, 508, 70, 508, 74, 507, 76, 508, 78, 507, 85, 513, 92, 514, 98, 517, 99, 519, 97, 527, 96, 530, 96]
+  },
+  {
+    key: 'м. Пребраженськ',
+    region: 'Волгородська',
+    aliases: ['пребраженськ', 'пребраженська', 'пребраженську', 'пребраженськом', 'пребраженск', 'пребраженска', 'пребраженске'],
+    points: [513, 92, 507, 85, 508, 78, 507, 76, 508, 74, 508, 70, 507, 68, 507, 66, 509, 64, 501, 51, 501, 51, 496, 48, 492, 47, 492, 54, 495, 64, 496, 64, 497, 69, 499, 71, 501, 72, 501, 72, 503, 77, 503, 83, 504, 89, 510, 90, 513, 92]
+  }
+);
+
+SMALL_SETTLEMENT_DEFINITIONS.push(
+  {
+    key: 'с. Бірове',
+    region: 'Закордонська',
+    aliases: ['бірове', 'біровому', 'бірового', 'біровим', 'бирове', 'бирово', 'бировом'],
+    points: [496, 114, 493, 116, 488, 123, 489, 124, 489, 128, 487, 129, 485, 132, 485, 140, 483, 140, 482, 143, 495, 147, 496, 114]
+  },
+  {
+    key: 'м. Вишів',
+    region: 'Закордонська',
+    aliases: ['вишів', 'вишева', 'вишеву', 'вишеві', 'вишевом', 'вышев', 'вышеве'],
+    points: [496, 115, 494, 111, 493, 108, 492, 106, 492, 105, 491, 105, 488, 104, 487, 106, 485, 107, 481, 112, 482, 114, 480, 114, 479, 116, 480, 133, 476, 135, 485, 140, 485, 133, 487, 129, 489, 128, 489, 124, 488, 124, 492, 116, 496, 115]
+  },
+  {
+    key: 'м. Новоградо - Прикопське',
+    region: 'Закордонська',
+    aliases: [
+      'новоградо - прикопське', 'новоградо-прикопське', 'новоградо прикопське',
+      'новоградо-прикопському', 'новоградо-прикопського',
+      'новоградо - прикопское', 'новоградо-прикопское', 'новоградо прикопское'
+    ],
+    points: [496, 114, 493, 110, 493, 108, 492, 107, 492, 104, 491, 103, 491, 103, 492, 99, 490, 96, 491, 95, 491, 93, 489, 93, 489, 91, 488, 91, 489, 64, 496, 64, 497, 70, 496, 113, 496, 113, 496, 113]
+  },
+  {
+    key: 'м. Горбів',
+    region: 'Закордонська',
+    aliases: ['горбів', 'горбова', 'горбову', 'горбові', 'горбовом', 'горбов', 'горбове'],
+    points: [489, 64, 485, 61, 481, 75, 479, 90, 478, 111, 479, 116, 480, 114, 482, 114, 481, 112, 486, 107, 487, 105, 487, 100, 486, 98, 486, 94, 487, 92, 488, 91, 489, 64]
+  }
+);
+SMALL_SETTLEMENT_DEFINITIONS.push(
+  {
+    key: "м. Ф'ялівка",
+    region: 'Старогородська',
+    aliases: ["ф'ялівка", "ф*ялівка", "фялівка", "ф'ялівці", "ф'ялівку", "ф'ялівки", "фяловка", "фяловке"],
+    points: [651, 260, 643, 255, 644, 260, 643, 268, 640, 270, 632, 276, 630, 279, 630, 281, 629, 283, 627, 284, 627, 286, 629, 287, 628, 289, 628, 291, 637, 294, 654, 305, 655, 279, 652, 260, 651, 260, 652, 260]
+  },
+  {
+    key: 'м. Лиман',
+    region: 'Старогородська',
+    aliases: ['лиман', 'лимані', 'лиману', 'лимана', 'лиманом', 'лимане'],
+    points: [643, 256, 637, 257, 635, 253, 633, 253, 629, 255, 627, 254, 627, 256, 625, 256, 623, 257, 620, 257, 620, 258, 620, 259, 613, 272, 611, 282, 628, 291, 628, 290, 629, 287, 628, 287, 627, 286, 627, 284, 629, 283, 630, 281, 630, 279, 632, 275, 633, 276, 635, 274, 639, 271, 641, 269, 643, 268, 644, 265, 644, 260, 644, 260, 643, 256]
+  },
+  {
+    key: 'с. Гирівка',
+    region: 'Старогородська',
+    aliases: ['гирівка', 'гирівці', 'гирівку', 'гирівки', 'гировка', 'гировке', 'гировку'],
+    points: [643, 256, 637, 257, 635, 253, 633, 253, 629, 255, 627, 254, 627, 256, 625, 256, 623, 257, 620, 257, 620, 258, 620, 259, 613, 272, 611, 282, 628, 291, 628, 290, 629, 287, 628, 287, 627, 286, 627, 284, 629, 283, 630, 281, 630, 279, 632, 275, 633, 276, 635, 274, 639, 271, 641, 269, 643, 268, 644, 265, 644, 260, 644, 260, 643, 256]
+  }
+);
+SMALL_SETTLEMENT_DEFINITIONS.push(
+  {
+    key: 'м. Раків',
+    region: 'Старогородська',
+    aliases: ['раків', 'ракова', 'ракову', 'ракові', 'раковом', 'раков', 'ракове'],
+    points: [620, 257, 619, 256, 615, 255, 613, 255, 611, 252, 610, 250, 610, 247, 603, 245, 599, 246, 598, 246, 598, 246, 594, 244, 592, 243, 590, 245, 588, 246, 586, 246, 585, 248, 583, 249, 582, 251, 583, 253, 583, 255, 584, 257, 585, 259, 586, 259, 586, 259, 583, 265, 585, 269, 593, 273, 607, 281, 611, 280, 613, 272, 620, 257]
+  },
+  {
+    key: 'м. Дуб',
+    region: 'Старогородська',
+    aliases: ['дуб', 'дубі', 'дубу', 'дуба', 'дубом', 'дубе'],
+    points: [593, 273, 590, 271, 586, 270, 585, 269, 583, 265, 586, 259, 584, 259, 584, 257, 583, 255, 583, 253, 582, 250, 583, 249, 578, 246, 573, 248, 571, 244, 569, 245, 568, 247, 565, 256, 564, 269, 571, 275, 593, 273]
+  },
+  {
+    key: 'м. Зозулево',
+    region: 'Старогородська',
+    aliases: ['зозулево', 'зозулеве', 'зозулевому', 'зозулевого', 'зозулевим', 'зозулевом'],
+    points: [593, 243, 591, 244, 590, 245, 587, 246, 586, 246, 585, 248, 583, 249, 577, 246, 573, 248, 571, 244, 569, 245, 568, 247, 570, 238, 573, 235, 575, 230, 573, 225, 591, 218, 597, 235, 592, 233, 591, 236, 595, 238, 597, 238, 598, 240, 603, 242, 603, 245, 599, 245, 596, 244, 593, 243]
+  },
+  {
+    key: 'с. Вугледар',
+    region: 'Старогородська',
+    aliases: ['вугледар', 'вугледарі', 'вугледару', 'вугледара', 'вугледаром', 'угледар', 'угледаре', 'угледара'],
+    points: [603, 246, 603, 241, 604, 239, 606, 239, 606, 237, 604, 237, 600, 233, 597, 235, 595, 234, 595, 233, 596, 224, 598, 220, 617, 224, 622, 231, 623, 233, 614, 244, 620, 257, 617, 256, 615, 255, 612, 253, 611, 251, 610, 248, 604, 246, 604, 246]
+  }
+);
+
 const SMALL_SETTLEMENT_KEYS = new Set(SMALL_SETTLEMENT_DEFINITIONS.map(x => x.key));
 for (const place of SMALL_SETTLEMENT_DEFINITIONS) {
   REGION_POLYGONS[place.key] = toPairs(place.points);
-  CITY_TO_REGION[place.key] = 'Старогородська';
+  CITY_TO_REGION[place.key] = place.region || 'Старогородська';
   CITY_ALIASES[place.key] = Array.from(new Set([place.key.toLowerCase(), ...place.aliases]));
 }
+// Мониторинг производительности (обновление каждые 500 мс = 0.5 сек) по F3
+(function () {
+  const perfBox = document.createElement('div');
+  perfBox.id = 'perfMonitorBox';
+  perfBox.style.cssText = 'display:none;position:fixed;top:56px;left:14px;z-index:9999;background:rgba(15,23,42,0.92);color:#38bdf8;border:1px solid #38bdf8;border-radius:8px;padding:8px 12px;font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.5;pointer-events:none;box-shadow:0 4px 12px rgba(0,0,0,0.45);';
+  document.body.appendChild(perfBox);
+
+  let visible = false;
+  let frames = 0;
+  let busyTimeTotal = 0;
+  let lastFrameEnd = performance.now();
+  let lastUpdate = performance.now();
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'F3' || e.key === 'F3') {
+      e.preventDefault();
+      visible = !visible;
+      perfBox.style.display = visible ? 'block' : 'none';
+    }
+  });
+
+  function loop(now) {
+    // Замеряем фактическое время работы процессора в потоке вкладки
+    const workStart = performance.now();
+    const frameGap = Math.max(0, workStart - lastFrameEnd);
+    if (frameGap > 16.7) {
+      busyTimeTotal += Math.min(500, frameGap - 16.7);
+    }
+    frames++;
+
+    const elapsed = now - lastUpdate;
+
+    // Обновляем цифры ровно каждые 500 мс (0.5 секунды)
+    if (elapsed >= 500) {
+      const fps = Math.round((frames * 1000) / elapsed);
+      const cpuPercent = Math.min(100, Math.max(1, Math.round((busyTimeTotal / elapsed) * 100)));
+
+      frames = 0;
+      busyTimeTotal = 0;
+      lastUpdate = now;
+
+      if (visible) {
+        let ramText = 'н/д';
+        if (performance && performance.memory) {
+          const usedMb = (performance.memory.usedJSHeapSize / 1048576).toFixed(1);
+          const totalMb = (performance.memory.jsHeapSizeLimit / 1048576).toFixed(0);
+          ramText = usedMb + ' МБ / ' + totalMb + ' МБ';
+        }
+        const loadHint = cpuPercent < 40 ? 'низкая' : (cpuPercent < 75 ? 'средняя' : 'высокая');
+        perfBox.innerHTML =
+          '<div><b>📊 FPS:</b> ' + fps + '</div>' +
+          '<div><b>⚙️ Нагрузка:</b> ' + cpuPercent + '% (' + loadHint + ')</div>' +
+          '<div><b>🧠 ОЗУ:</b> ' + ramText + '</div>';
+      }
+    }
+
+    lastFrameEnd = performance.now();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+
+
 
 </script>
 </body>
